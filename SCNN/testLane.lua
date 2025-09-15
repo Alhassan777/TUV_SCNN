@@ -100,6 +100,95 @@ for n, sample in valLoader:run() do
       lines[{3,{},{}}] = line3
       lines[{1,{},{}}]:add(line4)
       lines[{3,{},{}}]:add(line4)
+      -- save per-pixel segmentation (argmax over classes) as color mask
+      do
+         local _, maxIdx = torch.max(outputn, 1) -- 1 x H x W, indices in [1..5]
+         maxIdx = maxIdx:squeeze(1):float() -- H x W
+         -- build color mask: background(1)=black, lane1(2)=red, lane2(3)=green, lane3(4)=blue, lane4(5)=yellow
+         local H, W = maxIdx:size(1), maxIdx:size(2)
+         local color = torch.FloatTensor(3, H, W):zero()
+         local mask1 = torch.eq(maxIdx, 2):float()
+         local mask2 = torch.eq(maxIdx, 3):float()
+         local mask3 = torch.eq(maxIdx, 4):float()
+         local mask4 = torch.eq(maxIdx, 5):float()
+         -- red for lane1
+         color[{1,{},{}}]:add(mask1)
+         -- green for lane2
+         color[{2,{},{}}]:add(mask2)
+         -- blue for lane3
+         color[{3,{},{}}]:add(mask3)
+         -- yellow (red+green) for lane4
+         color[{1,{},{}}]:add(mask4)
+         color[{2,{},{}}]:add(mask4)
+         local maskPath = opt.save .. string.sub(ffi.string(imgpath[b]:data()), 1, -5) .. '_mask.png'
+         local resPath = maskPath
+         local subPath = '.'
+         local j = string.find(resPath, '/')
+         while j do
+            subPath = subPath .. '/' .. string.sub(resPath, 1, j-1)
+            if not paths.dirp(subPath) then
+               lfs.mkdir(subPath)
+            end
+            resPath = string.sub(resPath, j+1, -1)
+            j = string.find(resPath, '/')
+         end
+         image.save(maskPath, color:clamp(0,1))
+      end
+      -- binary straight/turning classification based on centerline slope in bottom ROI
+      do
+         local H = outputn:size(2)
+         local W = outputn:size(3)
+         -- combine lane probabilities (classes 2..5, adjusted by offset when smoothing)
+         local lanes = outputn[{{2-offset,5-offset},{},{}}]:clone()
+         local laneProb = torch.sum(lanes, 1):squeeze(1) -- H x W
+         local y0 = math.floor(H * 0.6)
+         if y0 < 1 then y0 = 1 end
+         local ys, xs = {}, {}
+         for y = y0, H do
+            local row = laneProb[{y,{}}]
+            local s = row:sum()
+            if s > 1e-6 then
+               local xIdx = torch.linspace(1, W, W)
+               local x_mean = torch.cmul(row, xIdx):sum() / s
+               table.insert(ys, y)
+               table.insert(xs, x_mean)
+            end
+         end
+         local straight = false
+         if #ys >= 10 then
+            -- normalize coordinates
+            local yTensor = torch.FloatTensor(ys):add(-y0):div(H)
+            local xTensor = torch.FloatTensor(xs):div(W)
+            local yMean = yTensor:mean()
+            local xMean = xTensor:mean()
+            local cov = torch.cmul(yTensor - yMean, xTensor - xMean):mean()
+            local varY = torch.pow(yTensor - yMean, 2):mean()
+            local m = 0.0
+            if varY > 1e-8 then
+               m = cov / varY
+            end
+            local angle = math.atan(m) -- radians
+            straight = math.abs(angle) < 0.087 -- ~5 degrees
+         else
+            straight = false
+         end
+         local straightPath = opt.save .. string.sub(ffi.string(imgpath[b]:data()), 1, -5) .. '_straight.txt'
+         local resPath = straightPath
+         local subPath = '.'
+         local j = string.find(resPath, '/')
+         while j do
+            subPath = subPath .. '/' .. string.sub(resPath, 1, j-1)
+            if not paths.dirp(subPath) then
+               lfs.mkdir(subPath)
+            end
+            resPath = string.sub(resPath, j+1, -1)
+            j = string.find(resPath, '/')
+         end
+         local f2 = assert(io.open(straightPath, 'w'))
+         if straight then f2:write('1') else f2:write('0') end
+         f2:close()
+         print('straight: ' .. (straight and '1' or '0'))
+      end
       local savePath, resPath
       local subPath = '.'
       for i = 1,4 do
